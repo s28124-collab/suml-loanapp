@@ -1,0 +1,124 @@
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  azureSubscriptionConnection: 'azure-connection'
+  imageRepository: 'loanapp'
+  acrName: 'acrloanappdevplc'
+  containerRegistry: 'acrloanappdevplc.azurecr.io'
+  dockerfilePath: 'loanapp/Dockerfile'
+  tag: '$(Build.BuildId)'
+
+pool:
+  name: Default
+
+stages:
+- stage: Infrastructure
+  displayName: 'Provision Infrastructure'
+  jobs:
+  - job: TerraformDeploy
+    displayName: 'Terraform Apply'
+    steps:
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: 'latest'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Init'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/loanapp/terraform'
+        backendServiceArm: '$(azureSubscriptionConnection)'
+        backendAzureRmResourceGroupName: 'rg-loanapp-dev-plc'
+        backendAzureRmStorageAccountName: 'stloanapptfstate'
+        backendAzureRmContainerName: 'tfstate'
+        backendAzureRmKey: 'terraform.tfstate'
+
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Apply'
+      inputs:
+        provider: 'azurerm'
+        command: 'apply'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/loanapp/terraform'
+        environmentServiceNameAzureRM: '$(azureSubscriptionConnection)'
+        commandOptions: '-auto-approve'
+
+- stage: BuildAndPush
+  displayName: 'Build and Push Stage'
+  dependsOn: Infrastructure
+  jobs:
+  - job: BuildAndPushImage
+    displayName: 'Build and Push Docker Image'
+    timeoutInMinutes: 120
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Train Model'
+      inputs:
+        azureSubscription: '$(azureSubscriptionConnection)'
+        scriptType: 'ps'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          python -m venv .venv
+          .\.venv\Scripts\Activate.ps1
+          pip install -r loanapp/requirements.txt
+          Push-Location loanapp
+          python train_model.py
+          Pop-Location
+
+    - task: AzureCLI@2
+      displayName: 'Build and Push to ACR'
+      timeoutInMinutes: 90
+      inputs:
+        azureSubscription: '$(azureSubscriptionConnection)'
+        scriptType: 'ps'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          Write-Host "Logging in to ACR..."
+          $acrPass = az acr credential show --name $(acrName) --query "passwords[0].value" -o tsv
+          docker login $(containerRegistry) -u $(acrName) -p $acrPass
+          Write-Host "Building Docker image..."
+          docker build --progress=plain -t $(containerRegistry)/$(imageRepository):$(tag) -f loanapp/Dockerfile loanapp
+          docker tag $(containerRegistry)/$(imageRepository):$(tag) $(containerRegistry)/$(imageRepository):latest
+          Write-Host "Pushing to ACR..."
+          docker push $(containerRegistry)/$(imageRepository):$(tag)
+          docker push $(containerRegistry)/$(imageRepository):latest
+          Write-Host "Done!"
+
+- stage: Deploy
+  displayName: 'Deploy to Container App'
+  dependsOn: BuildAndPush
+  jobs:
+  - job: DeployContainerApp
+    displayName: 'Update Container App'
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Deploy to Azure Container Apps'
+      inputs:
+        azureSubscription: '$(azureSubscriptionConnection)'
+        scriptType: 'ps'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          $exists = az containerapp show --name ca-loanapp-dev-plc --resource-group rg-loanapp-dev-plc --query "name" -o tsv 2>$null
+          if ($exists) {
+            az containerapp update `
+              --name ca-loanapp-dev-plc `
+              --resource-group rg-loanapp-dev-plc `
+              --image $(containerRegistry)/$(imageRepository):$(tag)
+          } else {
+            az containerapp create `
+              --name ca-loanapp-dev-plc `
+              --resource-group rg-loanapp-dev-plc `
+              --environment cae-loanapp-dev-plc `
+              --image $(containerRegistry)/$(imageRepository):$(tag) `
+              --registry-server $(containerRegistry) `
+              --registry-username $(az acr credential show --name $(acrName) --query username -o tsv) `
+              --registry-password $(az acr credential show --name $(acrName) --query "passwords[0].value" -o tsv) `
+              --target-port 8501 `
+              --ingress external `
+              --cpu 0.5 `
+              --memory 1Gi
+          }
